@@ -1,0 +1,42 @@
+name: Benchmark published MNIST image
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mnist-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    env:
+      IMAGE: ghcr.io/anastas-ss/mlops-hw1:v1.0.0
+      DIGEST: sha256:0d3f09fdbe7c14a7e31d2c6676c8ff4540c130822b143b22e24b2b1050c5e3a2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pull anonymously and verify the release digest
+        run: |
+          set -euo pipefail
+          docker --config "$(mktemp -d)" pull --platform linux/amd64 "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
+            grep -Fx "${IMAGE%:*}@$DIGEST"
+          test "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = amd64
+      - name: Test localhost inference with 1, 4, 8 and 16 concurrent clients
+        run: |
+          set -euo pipefail
+          CPUS=$(nproc)
+          if (( CPUS > 4 )); then CPUS=4; fi
+          export CPUS
+          cid=$(docker run --pull=never -d --cpus="$CPUS" --memory=1g \
+              -p 127.0.0.1::8000 "$IMAGE")
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          addr=$(docker port "$cid" 8000/tcp)
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://$addr/v2/health/ready"
+          echo
+          python3 -u tests/load.py --port "${addr##*:}" --container "$cid"
