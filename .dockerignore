@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+.uv-cache
+.env
+.env.*
+**/__pycache__
+*.pyc
+.DS_Store
+tests
+reports
+examples
+**/*.part.*
