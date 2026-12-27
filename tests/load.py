@@ -130,23 +130,36 @@ def run_level(port, cases, count, seconds, repeat):
 
 
 def sample(container, samples):
-    fmt = "{{.CPUPerc}} {{.MemUsage}}"
-    proc = subprocess.Popen(["docker", "stats", "--format", fmt, container],
-                            text=True, stdout=subprocess.PIPE)
+    """Read Linux cgroup v2 counters from the runner without running a process in the container."""
+    pid = int(subprocess.check_output(
+        ["docker", "inspect", "-f", "{{.State.Pid}}", container], text=True))
+    relative = next(line[3:] for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+                    if line.startswith("0::/"))
+    if relative == "/" or ".." in Path(relative).parts:
+        raise RuntimeError("Cannot distinguish container cgroup from host")
+    root = Path("/sys/fs/cgroup") / relative.lstrip("/")
+    if not (root / "cpu.stat").is_file() or int((root / "memory.max").read_text()) != 2**30:
+        raise RuntimeError("Expected cgroup v2 and 1 GiB memory limit")
+
+    def snapshot():
+        cpu = dict(line.split() for line in (root / "cpu.stat").read_text().splitlines())
+        return (time.perf_counter(), int(cpu["usage_usec"]) / 1e6,
+                int((root / "memory.current").read_text()) / 2**20)
+
+    previous = snapshot()
+    stop = threading.Event()
+
     def collect():
-        for line in proc.stdout:
-            try:
-                cpu, mem = line.split()[:2]
-                for unit, mult in (("GiB", 1024), ("MiB", 1), ("KiB", 1/1024), ("B", 1/1048576)):
-                    if mem.endswith(unit):
-                        samples.append((time.perf_counter(), float(cpu.rstrip("%")),
-                                        float(mem[:-len(unit)]) * mult))
-                        break
-            except (ValueError, IndexError):
-                continue
+        prev_t, prev_cpu, _ = previous
+        while not stop.wait(1):
+            t, current_cpu, memory = snapshot()
+            usage = 100 * (current_cpu - prev_cpu) / (t - prev_t)
+            samples.append((t, round(usage, 2), round(memory, 2)))
+            prev_t, prev_cpu = t, current_cpu
+
     thread = threading.Thread(target=collect, daemon=True)
     thread.start()
-    return proc, thread
+    return stop, thread
 
 
 def main():
@@ -168,7 +181,7 @@ def main():
                 run=os.environ.get("GITHUB_RUN_ID"), commit=os.environ.get("GITHUB_SHA"))
     print("BENCH_INFO", json.dumps(info), flush=True)
     rows = []
-    proc, thread = sample(args.container, samples)
+    stop, thread = sample(args.container, samples)
     started = time.perf_counter()
     try:
         warm, _, _ = run_level(port, cases, 2, 15, 0)
@@ -184,13 +197,14 @@ def main():
                 rows.append(row)
                 print("BENCH_ROW", json.dumps(row), flush=True)
     finally:
-        proc.terminate()
-        proc.wait(timeout=10)
+        stop.set()
         thread.join(timeout=3)
     after = read_json(port, MODEL + "/ready")
     if not after["ready"] or scores(read_json(port, PATH, cases[0][0]), 0) != cases[0][1]:
         raise RuntimeError("Post-test inference failed")
     print("BENCH_READY true", flush=True)
+    if not all(row["samples"] for row in rows):
+        raise RuntimeError("Missing cgroup samples")
     root = Path("reports")
     root.mkdir(exist_ok=True)
     (root / "benchmark.json").write_text(json.dumps(dict(info=info, rows=rows, ready=True),

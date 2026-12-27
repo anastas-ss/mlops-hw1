@@ -1,6 +1,12 @@
 name: Benchmark published MNIST image
 on:
   workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per level
+        type: choice
+        options: ['15', '30', '60']
+        default: '15'
 
 permissions:
   contents: read
@@ -28,6 +34,8 @@ jobs:
             grep -Fx "${IMAGE%:*}@$DIGEST"
           test "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = amd64
       - name: Test localhost inference with 1, 4, 8 and 16 concurrent clients
+        env:
+          SECONDS_PER_LEVEL: ${{ inputs.seconds }}
         run: |
           set -euo pipefail
           CPUS=$(nproc)
@@ -48,4 +56,4 @@ jobs:
           done
           curl -fsS --max-time 3 "$ready" || { docker logs --tail 30 "$cid"; exit 1; }
           echo
-          python3 -u tests/load.py --port "${addr##*:}" --container "$cid"
+          python3 -u tests/load.py --port "${addr##*:}" --container "$cid" --seconds "$SECONDS_PER_LEVEL"
