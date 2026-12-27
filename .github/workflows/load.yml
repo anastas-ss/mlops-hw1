@@ -37,6 +37,15 @@ jobs:
               -p 127.0.0.1::8000 "$IMAGE")
           trap 'docker rm -f "$cid" >/dev/null' EXIT
           addr=$(docker port "$cid" 8000/tcp)
-          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://$addr/v2/health/ready"
+          ready="http://$addr/v2/health/ready"
+          for attempt in {1..45}; do
+            if curl -fs --max-time 2 "$ready" >/dev/null; then break; fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' "$cid")" != true ]]; then
+              docker logs --tail 30 "$cid"
+              exit 1
+            fi
+            sleep 1
+          done
+          curl -fsS --max-time 3 "$ready" || { docker logs --tail 30 "$cid"; exit 1; }
           echo
           python3 -u tests/load.py --port "${addr##*:}" --container "$cid"
